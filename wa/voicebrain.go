@@ -167,6 +167,11 @@ type voiceSession struct {
 	ttsMu       sync.RWMutex
 	ttsProvider string
 	sttProvider string
+	// sttReady closes once transcription is connected — or has failed to,
+	// in which case stt stays nil. Hearing connects in the background: the
+	// call must not wait on it (see connectSTT).
+	sttReady chan struct{}
+	sttMu    sync.RWMutex
 	// pending is what was handed to synthesis and has not started playing.
 	// A provider that refuses does so after accepting the text, so without
 	// this the sentence it refused — often the greeting — is simply gone.
@@ -183,6 +188,12 @@ type voiceSession struct {
 	lastAudio    time.Time
 	replyPlaying bool
 
+	// ctx lives as long as the call. A replacement synthesiser is dialled
+	// with it because providers bind their read loop to the context they are
+	// dialled with: dialled under a short timeout, a replacement died the
+	// moment the dial returned, so after any barge-in or fallback the call
+	// had no voice at all.
+	ctx    context.Context
 	cancel context.CancelFunc
 	hangup func() error
 	closed sync.Once
@@ -216,27 +227,28 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 	conn.SetReadLimit(brainReadLimit)
 
 	sessCtx, cancel := context.WithCancel(context.Background())
-	stt, sttProvider, err := dialSTT(sessCtx, language)
-	if err != nil {
-		conn.CloseNow()
-		cancel()
-		return nil, fmt.Errorf("transcription: %w", err)
-	}
+	// Speaking is dialled here and hearing is not. The greeting needs a voice
+	// the moment the call connects; nobody says anything worth transcribing
+	// in the first second of it. Modulate's first connection after a quiet
+	// spell takes five to six seconds against 0.7 warm — measured — and calls
+	// are rare enough that nearly every one pays it, so waiting for it here
+	// held the ring open for six seconds before the call was even answered.
+	ttsStart := time.Now()
 	tts, ttsProvider, err := dialTTS(sessCtx, language, strings.TrimSpace(opts.Voice))
 	if err != nil {
-		stt.Close()
 		conn.CloseNow()
 		cancel()
 		return nil, fmt.Errorf("synthesis: %w", err)
 	}
-	s.log.Infof("call %s: %s", callID, describeSpeech(sttProvider, ttsProvider))
+	s.log.Infof("call %s: speaking via %s (connected in %v)", callID, ttsProvider,
+		time.Since(ttsStart).Round(time.Millisecond))
 
 	v := &voiceSession{
-		svc: s, opts: opts, conn: conn, stt: stt, tts: tts,
-		sttProvider: sttProvider, ttsProvider: ttsProvider,
+		svc: s, opts: opts, conn: conn, tts: tts,
+		ttsProvider: ttsProvider, sttReady: make(chan struct{}),
 		src: newStreamSource(), sink: newStreamSink(),
 		callID: callID, peer: peer, peerName: peerName,
-		turns: make(chan string, 1), cancel: cancel,
+		turns: make(chan string, 1), ctx: sessCtx, cancel: cancel,
 	}
 	if path := strings.TrimSpace(os.Getenv("WACLI_VOICE_DUMP")); path != "" {
 		if f, err := os.Create(path); err == nil {
@@ -244,6 +256,7 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 			s.log.Infof("dumping transcription audio to %s (raw s16le 16kHz mono)", path)
 		}
 	}
+	go v.connectSTT(sessCtx, language)
 	go v.pumpMic(sessCtx)
 	go v.pumpSpeech(sessCtx)
 	go v.pumpVoice(sessCtx)
@@ -260,9 +273,45 @@ func (v *voiceSession) begin(direction string) {
 	})
 }
 
+// connectSTT dials transcription while the call is already live.
+//
+// If nothing can hear the caller the call cannot work, so it ends — but only
+// after trying every provider, and with the reason logged where a silent call
+// would otherwise leave nothing to go on.
+func (v *voiceSession) connectSTT(ctx context.Context, language string) {
+	defer close(v.sttReady)
+	start := time.Now()
+	stt, provider, err := dialSTT(ctx, language)
+	if err != nil {
+		if ctx.Err() == nil {
+			v.svc.log.Warnf("call %s: nothing can hear the caller: %v", v.callID, err)
+			go v.finish("transcription unavailable")
+		}
+		return
+	}
+	v.sttMu.Lock()
+	v.stt, v.sttProvider = stt, provider
+	v.sttMu.Unlock()
+	v.svc.log.Infof("call %s: hearing via %s (connected in %v)", v.callID, provider,
+		time.Since(start).Round(time.Millisecond))
+}
+
+func (v *voiceSession) currentSTT() speech.STT {
+	v.sttMu.RLock()
+	defer v.sttMu.RUnlock()
+	return v.stt
+}
+
+// micBacklogFrames bounds the audio held while transcription connects: 15 s
+// of 60 ms frames, well past the slowest connection measured.
+const micBacklogFrames = 250
+
 // pumpMic feeds the caller's audio to the transcriber as it arrives, so by the
-// time they stop talking the recogniser is essentially done.
+// time they stop talking the recogniser is essentially done. Until the
+// transcriber has connected the audio is held, not dropped: a caller who
+// talks over the greeting is heard.
 func (v *voiceSession) pumpMic(ctx context.Context) {
+	var backlog [][]byte
 	for {
 		select {
 		case <-ctx.Done():
@@ -292,7 +341,22 @@ func (v *voiceSession) pumpMic(ctx context.Context) {
 				v.svc.log.Infof("call %s: %d frames to transcription, level %.4f",
 					v.callID, v.micFrames, pcmLevel(frame))
 			}
-			if err := v.stt.Send(ctx, frame); err != nil {
+			stt := v.currentSTT()
+			if stt == nil {
+				if len(backlog) < micBacklogFrames {
+					backlog = append(backlog, frame)
+				}
+				continue
+			}
+			if len(backlog) > 0 {
+				for _, held := range backlog {
+					if err := stt.Send(ctx, held); err != nil {
+						break
+					}
+				}
+				backlog = nil
+			}
+			if err := stt.Send(ctx, frame); err != nil {
 				if ctx.Err() == nil {
 					v.svc.log.Warnf("call %s: transcription send: %v", v.callID, err)
 				}
@@ -315,7 +379,16 @@ func (v *voiceSession) pumpSpeech(ctx context.Context) {
 		}
 		mu.Unlock()
 	}()
-	for ev := range v.stt.Events() {
+	select {
+	case <-v.sttReady:
+	case <-ctx.Done():
+		return
+	}
+	stt := v.currentSTT()
+	if stt == nil {
+		return
+	}
+	for ev := range stt.Events() {
 		if v.sttEvents++; v.sttEvents == 1 {
 			v.svc.log.Infof("call %s: transcription is responding (first event kind %v)", v.callID, ev.Kind)
 		}
@@ -488,8 +561,12 @@ func (v *voiceSession) replaceTTS() {
 	if language == "" {
 		language = "en-IN"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), brainHandshakeTimeout)
-	defer cancel()
+	// The session's context, not a dial timeout: see the ctx field. Every
+	// provider bounds its own handshake.
+	ctx := v.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fresh, provider, err := ttsDialer(ctx, language, strings.TrimSpace(v.opts.Voice))
 	if err != nil {
 		// The old socket stays; the discard flag still protects the caller
@@ -766,7 +843,9 @@ func (v *voiceSession) finish(reason string) {
 		v.cancel()
 		_ = v.src.Close()
 		_ = v.sink.Close()
-		_ = v.stt.Close()
+		if stt := v.currentSTT(); stt != nil {
+			_ = stt.Close()
+		}
 		if t := v.currentTTS(); t != nil {
 			_ = t.Close()
 		}

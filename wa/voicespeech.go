@@ -3,7 +3,6 @@ package wa
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -201,9 +200,4 @@ func sttTerms() []string {
 		}
 	}
 	return out
-}
-
-// describeSpeech is the one log line that says what a call is running on.
-func describeSpeech(stt, tts string) string {
-	return fmt.Sprintf("hearing via %s, speaking via %s", stt, tts)
 }
