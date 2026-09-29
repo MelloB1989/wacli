@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/MelloB1989/wacli/wa/sarvam"
+	"github.com/MelloB1989/wacli/wa/speech"
 	"github.com/coder/websocket"
 	meowcaller "github.com/purpshell/meowcaller"
 	"go.mau.fi/whatsmeow/types"
@@ -66,6 +66,10 @@ const (
 	// and playback resumes from the same frame with nothing lost. Real
 	// interruptions ("wait", "no", "hang on") are longer than this.
 	bargeConfirm = 250 * time.Millisecond
+
+	// maxSilentSynthDeaths bounds how often a call redials a synthesiser that
+	// keeps closing before it has said anything.
+	maxSilentSynthDeaths = 3
 
 	// hangupDrain bounds how long a hangup waits for the goodbye to finish
 	// playing. Cutting "bye" in half is worse than a second's delay.
@@ -121,8 +125,8 @@ type voiceSession struct {
 	opts VoiceBrainOptions
 
 	conn *websocket.Conn // brain
-	stt  *sarvam.STT
-	tts  *sarvam.TTS
+	stt  speech.STT
+	tts  speech.TTS
 	src  *streamSource
 	sink *streamSink
 
@@ -157,9 +161,18 @@ type voiceSession struct {
 	// bargeMu guards the pause-then-confirm timer.
 	bargeMu    sync.Mutex
 	bargeTimer *time.Timer
-	// ttsMu guards tts, which is replaced after a confirmed barge-in so
-	// nothing of the interrupted reply survives on the wire.
-	ttsMu sync.RWMutex
+	// ttsMu guards tts and ttsProvider. tts is replaced after a confirmed
+	// barge-in, so nothing of the interrupted reply survives on the wire, and
+	// when a provider refuses mid-call, so the call keeps a voice.
+	ttsMu       sync.RWMutex
+	ttsProvider string
+	sttProvider string
+	// pending is what was handed to synthesis and has not started playing.
+	// A provider that refuses does so after accepting the text, so without
+	// this the sentence it refused — often the greeting — is simply gone.
+	pendingMu    sync.Mutex
+	pending      []string
+	pendingReply bool
 	// lastSay is when text was last handed to synthesis and lastAudio when
 	// its audio last arrived; together they say whether we are mid-reply,
 	// since the synthesiser reports no completion of its own. replyPlaying
@@ -186,9 +199,8 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 	if strings.TrimSpace(opts.BrainURL) == "" {
 		return nil, errors.New("brain_url is required for a spoken call")
 	}
-	key := sarvamAPIKey()
-	if key == "" {
-		return nil, errors.New("SARVAM_API_KEY is not set; a spoken call needs the speech provider")
+	if err := speechConfigured(); err != nil {
+		return nil, err
 	}
 	language := strings.TrimSpace(opts.Language)
 	if language == "" {
@@ -203,24 +215,25 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 	}
 	conn.SetReadLimit(brainReadLimit)
 
-	cfg := sarvam.Config{APIKey: key}
 	sessCtx, cancel := context.WithCancel(context.Background())
-	stt, err := sarvam.DialSTT(sessCtx, cfg, language)
+	stt, sttProvider, err := dialSTT(sessCtx, language)
 	if err != nil {
 		conn.CloseNow()
 		cancel()
 		return nil, fmt.Errorf("transcription: %w", err)
 	}
-	tts, err := sarvam.DialTTS(sessCtx, cfg, language, strings.TrimSpace(opts.Voice), 0)
+	tts, ttsProvider, err := dialTTS(sessCtx, language, strings.TrimSpace(opts.Voice))
 	if err != nil {
 		stt.Close()
 		conn.CloseNow()
 		cancel()
 		return nil, fmt.Errorf("synthesis: %w", err)
 	}
+	s.log.Infof("call %s: %s", callID, describeSpeech(sttProvider, ttsProvider))
 
 	v := &voiceSession{
 		svc: s, opts: opts, conn: conn, stt: stt, tts: tts,
+		sttProvider: sttProvider, ttsProvider: ttsProvider,
 		src: newStreamSource(), sink: newStreamSink(),
 		callID: callID, peer: peer, peerName: peerName,
 		turns: make(chan string, 1), cancel: cancel,
@@ -307,15 +320,15 @@ func (v *voiceSession) pumpSpeech(ctx context.Context) {
 			v.svc.log.Infof("call %s: transcription is responding (first event kind %v)", v.callID, ev.Kind)
 		}
 		switch ev.Kind {
-		case sarvam.SpeechStart:
+		case speech.SpeechStart:
 			v.talking.Store(true)
 			v.onCallerSound()
 
-		case sarvam.SpeechEnd:
+		case speech.SpeechEnd:
 			v.talking.Store(false)
 			v.onCallerQuiet()
 
-		case sarvam.Transcript:
+		case speech.Transcript:
 			if !ev.Final || strings.TrimSpace(ev.Text) == "" {
 				continue
 			}
@@ -392,6 +405,7 @@ func (v *voiceSession) interrupt() {
 	played, _, _ := v.src.Stats()
 	v.src.Flush()
 	v.discard.Store(true)
+	v.clearPending()
 	// Only a cut REPLY is reported to the brain. A cut filler is nothing —
 	// the caller kept talking through "mm-hm", which is what fillers are for.
 	if v.isReplyPlaying() {
@@ -438,9 +452,28 @@ func (v *voiceSession) markSay(reply bool) {
 
 func (v *voiceSession) markAudio() {
 	v.sayMu.Lock()
-	defer v.sayMu.Unlock()
 	v.lastAudio = time.Now()
+	v.sayMu.Unlock()
+	// Audio is playing, so what was pending has been accepted.
+	v.clearPending()
 }
+
+func (v *voiceSession) addPending(text string, reply bool) {
+	v.pendingMu.Lock()
+	defer v.pendingMu.Unlock()
+	v.pending = append(v.pending, text)
+	v.pendingReply = v.pendingReply || reply
+}
+
+func (v *voiceSession) takePending() ([]string, bool) {
+	v.pendingMu.Lock()
+	defer v.pendingMu.Unlock()
+	out, reply := v.pending, v.pendingReply
+	v.pending, v.pendingReply = nil, false
+	return out, reply
+}
+
+func (v *voiceSession) clearPending() { _, _ = v.takePending() }
 
 func (v *voiceSession) isReplyPlaying() bool {
 	v.sayMu.Lock()
@@ -457,7 +490,7 @@ func (v *voiceSession) replaceTTS() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), brainHandshakeTimeout)
 	defer cancel()
-	fresh, err := sarvam.DialTTS(ctx, sarvam.Config{APIKey: sarvamAPIKey()}, language, strings.TrimSpace(v.opts.Voice), 0)
+	fresh, provider, err := ttsDialer(ctx, language, strings.TrimSpace(v.opts.Voice))
 	if err != nil {
 		// The old socket stays; the discard flag still protects the caller
 		// from the interrupted reply, just less airtightly.
@@ -465,18 +498,27 @@ func (v *voiceSession) replaceTTS() {
 		return
 	}
 	v.ttsMu.Lock()
-	old := v.tts
-	v.tts = fresh
+	old, oldProvider := v.tts, v.ttsProvider
+	v.tts, v.ttsProvider = fresh, provider
 	v.ttsMu.Unlock()
+	if provider != oldProvider {
+		v.svc.log.Warnf("call %s: now speaking via %s (was %s)", v.callID, provider, oldProvider)
+	}
 	if old != nil {
 		_ = old.Close()
 	}
 }
 
-func (v *voiceSession) currentTTS() *sarvam.TTS {
+func (v *voiceSession) currentTTS() speech.TTS {
 	v.ttsMu.RLock()
 	defer v.ttsMu.RUnlock()
 	return v.tts
+}
+
+func (v *voiceSession) currentTTSProvider() string {
+	v.ttsMu.RLock()
+	defer v.ttsMu.RUnlock()
+	return v.ttsProvider
 }
 
 // speak is the one way anything is said. It ends any discard in force —
@@ -485,6 +527,7 @@ func (v *voiceSession) currentTTS() *sarvam.TTS {
 func (v *voiceSession) speak(ctx context.Context, text string, reply bool) error {
 	v.discard.Store(false)
 	v.markSay(reply)
+	v.addPending(text, reply)
 	t := v.currentTTS()
 	if t == nil {
 		return errors.New("no synthesiser")
@@ -493,6 +536,22 @@ func (v *voiceSession) speak(ctx context.Context, text string, reply bool) error
 		return err
 	}
 	return t.Flush(ctx)
+}
+
+// respeakPending says again whatever a refusing provider swallowed. Nothing is
+// repeated after a barge-in: interrupt clears the queue, because what the
+// caller cut off is not worth finishing.
+func (v *voiceSession) respeakPending(ctx context.Context) {
+	lines, reply := v.takePending()
+	if len(lines) == 0 || v.discard.Load() {
+		return
+	}
+	for _, line := range lines {
+		if err := v.speak(ctx, line, reply); err != nil {
+			v.svc.log.Warnf("call %s: could not re-speak after switching provider: %v", v.callID, err)
+			return
+		}
+	}
 }
 
 // offer hands the newest utterance to the turn runner, displacing any older one
@@ -545,17 +604,29 @@ func (v *voiceSession) runTurns(ctx context.Context) {
 // The synthesiser can be replaced mid-call (see interrupt), so this follows
 // whichever socket is current rather than the one it started with.
 func (v *voiceSession) pumpVoice(ctx context.Context) {
+	// deaths counts synthesisers that closed without producing a sound. A
+	// provider that fails on every attempt would otherwise be redialled and
+	// re-fed the same text forever.
+	deaths := 0
 	for {
 		t := v.currentTTS()
 		if t == nil {
 			return
 		}
+		played := false
 		for chunk := range t.Audio() {
 			if v.discard.Load() {
 				continue
 			}
+			played = true
 			v.markAudio()
 			v.src.Push(chunk)
+		}
+		if played {
+			deaths = 0
+		} else if deaths++; deaths > maxSilentSynthDeaths {
+			v.svc.log.Warnf("call %s: synthesis failed %d times without a sound; the call has no voice", v.callID, deaths)
+			return
 		}
 		if ctx.Err() != nil {
 			return
@@ -564,10 +635,19 @@ func (v *voiceSession) pumpVoice(ctx context.Context) {
 		// to follow; if it simply died, dial another rather than go mute for
 		// the rest of the call.
 		if v.currentTTS() == t {
+			provider := v.currentTTSProvider()
+			if reason := t.Err(); reason != "" {
+				if noteRefusal(provider, reason) {
+					v.svc.log.Warnf("call %s: %s refused and is skipped for new calls for a while: %s", v.callID, provider, reason)
+				} else {
+					v.svc.log.Warnf("call %s: %s closed: %s", v.callID, provider, reason)
+				}
+			}
 			v.replaceTTS()
 			if v.currentTTS() == t {
 				return
 			}
+			v.respeakPending(ctx)
 		}
 	}
 }

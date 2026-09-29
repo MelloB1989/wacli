@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/MelloB1989/wacli/wa/speech"
 )
 
 const (
@@ -49,24 +51,18 @@ type Config struct {
 	TTSModel string
 }
 
-// EventKind distinguishes what arrived from the transcriber.
-type EventKind int
-
-const (
-	// SpeechStart is the VAD reporting the peer began talking. It is what triggers barge-in.
-	SpeechStart EventKind = iota
-	// SpeechEnd is the VAD reporting they stopped. It is what starts a reply.
-	SpeechEnd
-	// Transcript carries recognised words, partial or final.
-	Transcript
+// The event vocabulary is shared with every other provider, so a session can
+// hold any of them. Aliases keep this package's own names working.
+type (
+	EventKind = speech.EventKind
+	Event     = speech.Event
 )
 
-// Event is one message from the transcriber.
-type Event struct {
-	Kind  EventKind
-	Text  string
-	Final bool
-}
+const (
+	SpeechStart = speech.SpeechStart
+	SpeechEnd   = speech.SpeechEnd
+	Transcript  = speech.Transcript
+)
 
 // STT is a live transcription socket.
 type STT struct {
