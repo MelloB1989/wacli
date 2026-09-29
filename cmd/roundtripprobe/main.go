@@ -52,7 +52,7 @@ func main() {
 
 	var pcm []byte
 	first := time.Duration(0)
-	idle := time.NewTimer(3 * time.Second)
+	idle := time.NewTimer(15 * time.Second)
 collect:
 	for {
 		select {
