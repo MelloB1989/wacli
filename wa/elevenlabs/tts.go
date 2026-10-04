@@ -64,10 +64,20 @@ type Config struct {
 	Speed      float64
 }
 
+// UsesDialogue reports whether a model is served only by the text-to-dialogue
+// socket (v3 and v4 families), which also performs inline audio tags.
+func UsesDialogue(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "eleven_v3") || strings.HasPrefix(m, "eleven_v4")
+}
+
 // TTS is one call's synthesis socket.
 type TTS struct {
-	conn  *websocket.Conn
-	audio chan []byte
+	conn *websocket.Conn
+	// dialogue selects the text-to-dialogue protocol; voice is its voice id.
+	dialogue bool
+	voice    string
+	audio    chan []byte
 
 	wmu      sync.Mutex // serialises writes: speech, flushes and keepalives share the socket
 	lastSend time.Time
@@ -88,6 +98,21 @@ type voiceSettings struct {
 	Speed           float64 `json:"speed,omitempty"`
 }
 
+// dialogueInput is one spoken input on the dialogue socket.
+type dialogueInput struct {
+	Text    string `json:"text"`
+	VoiceID string `json:"voice_id"`
+}
+
+// dialogueOut is every message sent on the dialogue socket.
+type dialogueOut struct {
+	Voices      []string        `json:"voices,omitempty"`
+	Inputs      []dialogueInput `json:"inputs,omitempty"`
+	Flush       bool            `json:"flush,omitempty"`
+	CloseSocket bool            `json:"close_socket,omitempty"`
+	KeepAlive   bool            `json:"keep_alive,omitempty"`
+}
+
 type outbound struct {
 	Text          string         `json:"text"`
 	Flush         bool           `json:"flush,omitempty"`
@@ -99,9 +124,11 @@ type outbound struct {
 type inbound struct {
 	Audio   string `json:"audio"`
 	IsFinal bool   `json:"isFinal"`
-	Error   string `json:"error"`
-	Message string `json:"message"`
-	Code    any    `json:"code"`
+	// IsFinalSnake is the dialogue socket's spelling.
+	IsFinalSnake bool   `json:"is_final"`
+	Error        string `json:"error"`
+	Message      string `json:"message"`
+	Code         any    `json:"code"`
 }
 
 // Dial opens a synthesis socket for one call.
@@ -128,7 +155,13 @@ func Dial(ctx context.Context, cfg Config) (*TTS, error) {
 	if cfg.Language != "" {
 		q.Set("language_code", cfg.Language)
 	}
+	dialogue := UsesDialogue(model)
 	endpoint := fmt.Sprintf("%s/v1/text-to-speech/%s/stream-input?%s", base, url.PathEscape(cfg.VoiceID), q.Encode())
+	if dialogue {
+		q.Del("inactivity_timeout")
+		q.Del("language_code")
+		endpoint = fmt.Sprintf("%s/v1/text-to-dialogue/stream-input?%s", base, q.Encode())
+	}
 
 	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
@@ -142,7 +175,17 @@ func Dial(ctx context.Context, cfg Config) (*TTS, error) {
 	}
 	conn.SetReadLimit(readLimit)
 
-	t := &TTS{conn: conn, audio: make(chan []byte, 256), stop: make(chan struct{})}
+	t := &TTS{conn: conn, audio: make(chan []byte, 256), stop: make(chan struct{}),
+		dialogue: dialogue, voice: cfg.VoiceID}
+	if dialogue {
+		if err := t.writeRaw(ctx, dialogueOut{Voices: []string{cfg.VoiceID}}); err != nil {
+			conn.CloseNow()
+			return nil, fmt.Errorf("elevenlabs: open dialogue stream: %w", err)
+		}
+		go t.read(ctx)
+		go t.keepalive(ctx)
+		return t, nil
+	}
 
 	// The first message opens the stream and carries the settings. Its text is
 	// a single space, which the protocol requires and which says nothing.
@@ -175,13 +218,22 @@ func (t *TTS) Speak(ctx context.Context, text string) error {
 	if f := t.Err(); f != "" {
 		return errors.New("elevenlabs: " + f)
 	}
+	if t.dialogue {
+		return t.writeRaw(ctx, dialogueOut{Inputs: []dialogueInput{{Text: text + " ", VoiceID: t.voice}}})
+	}
 	return t.write(ctx, outbound{Text: text + " "})
 }
+
+// SupportsTags reports whether inline audio tags like [laughs] are performed rather than read aloud.
+func (t *TTS) SupportsTags() bool { return t.dialogue }
 
 // Flush generates whatever is queued now, ending a turn.
 func (t *TTS) Flush(ctx context.Context) error {
 	if f := t.Err(); f != "" {
 		return errors.New("elevenlabs: " + f)
+	}
+	if t.dialogue {
+		return t.writeRaw(ctx, dialogueOut{Inputs: []dialogueInput{{Text: " ", VoiceID: t.voice}}, Flush: true})
 	}
 	return t.write(ctx, outbound{Text: " ", Flush: true})
 }
@@ -203,11 +255,17 @@ func (t *TTS) Close() error {
 	defer cancel()
 	// The documented end-of-stream is an empty text message; best effort,
 	// since the socket is being closed either way.
-	_ = t.write(ctx, outbound{Text: ""})
+	if t.dialogue {
+		_ = t.writeRaw(ctx, dialogueOut{CloseSocket: true})
+	} else {
+		_ = t.write(ctx, outbound{Text: ""})
+	}
 	return t.conn.Close(websocket.StatusNormalClosure, "")
 }
 
-func (t *TTS) write(ctx context.Context, m outbound) error {
+func (t *TTS) write(ctx context.Context, m outbound) error { return t.writeRaw(ctx, m) }
+
+func (t *TTS) writeRaw(ctx context.Context, m any) error {
 	msg, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -241,7 +299,13 @@ func (t *TTS) keepalive(ctx context.Context) {
 			if idle < keepaliveEvery || t.Err() != "" {
 				continue
 			}
-			if err := t.write(ctx, outbound{Text: " "}); err != nil {
+			var err error
+			if t.dialogue {
+				err = t.writeRaw(ctx, dialogueOut{KeepAlive: true})
+			} else {
+				err = t.write(ctx, outbound{Text: " "})
+			}
+			if err != nil {
 				return
 			}
 		}
@@ -307,7 +371,7 @@ func (t *TTS) decode(data []byte) (pcm []byte, final bool, problem string) {
 			pcm = raw
 		}
 	}
-	return pcm, m.IsFinal, ""
+	return pcm, m.IsFinal || m.IsFinalSnake, ""
 }
 
 func (t *TTS) fail(reason string) {

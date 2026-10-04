@@ -1,8 +1,16 @@
 package elevenlabs
 
 import (
+	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 )
 
 func audioMsg(b []byte) []byte {
@@ -46,5 +54,119 @@ func TestGarbageIsIgnored(t *testing.T) {
 	tts := &TTS{}
 	if pcm, final, problem := tts.decode([]byte(`nonsense`)); pcm != nil || final || problem != "" {
 		t.Fatalf("garbage decoded as pcm=%v final=%v problem=%q", pcm, final, problem)
+	}
+}
+
+func TestUsesDialogueByModelFamily(t *testing.T) {
+	for m, want := range map[string]bool{
+		"eleven_v4_turbo": true, "eleven_v3": true, "ELEVEN_V3_x": true,
+		"eleven_flash_v2_5": false, "": false, "eleven_multilingual_v2": false,
+	} {
+		if UsesDialogue(m) != want {
+			t.Errorf("UsesDialogue(%q) = %v", m, !want)
+		}
+	}
+}
+
+// The dialogue socket takes voices first, then inputs with flush, and ends on close_socket.
+func TestDialogueSocketMessageShapes(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	var path, query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, query = r.URL.Path, r.URL.RawQuery
+		if r.Header.Get("xi-api-key") != "k" {
+			http.Error(w, "no key", 401)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, data, err := c.Read(context.Background())
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			got = append(got, string(data))
+			mu.Unlock()
+			if strings.Contains(string(data), `"flush":true`) {
+				_ = c.Write(context.Background(), websocket.MessageText, audioMsg([]byte{1, 2, 3, 4}))
+			}
+			if strings.Contains(string(data), "close_socket") {
+				_ = c.Write(context.Background(), websocket.MessageText, []byte(`{"audio":null,"is_final":true}`))
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tts, err := Dial(ctx, Config{APIKey: "k", VoiceID: "v1", Model: "eleven_v4_turbo", BaseURL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tts.SupportsTags() {
+		t.Error("a v4 model should support tags")
+	}
+	if err := tts.Speak(ctx, "[excited] Hello there."); err != nil {
+		t.Fatal(err)
+	}
+	if err := tts.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case pcm := <-tts.Audio():
+		if len(pcm) != 4 {
+			t.Fatalf("pcm = %v", pcm)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no audio")
+	}
+	_ = tts.Close()
+	deadline := time.After(2 * time.Second)
+	for range tts.Audio() {
+		select {
+		case <-deadline:
+			t.Fatal("audio never ended")
+		default:
+		}
+	}
+
+	if path != "/v1/text-to-dialogue/stream-input" || !strings.Contains(query, "model_id=eleven_v4_turbo") || !strings.Contains(query, "output_format=pcm_16000") {
+		t.Fatalf("endpoint = %s?%s", path, query)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		`{"voices":["v1"]}`,
+		`{"inputs":[{"text":"[excited] Hello there. ","voice_id":"v1"}]}`,
+		`{"inputs":[{"text":" ","voice_id":"v1"}],"flush":true}`,
+		`{"close_socket":true}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("messages:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestFlashModelKeepsTheSpeechSocket(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		c, err := websocket.Accept(w, r, nil)
+		if err == nil {
+			c.CloseNow()
+		}
+	}))
+	defer srv.Close()
+	tts, err := Dial(context.Background(), Config{APIKey: "k", VoiceID: "v1", BaseURL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+	if path != "/v1/text-to-speech/v1/stream-input" || tts.SupportsTags() {
+		t.Fatalf("path %q tags %v", path, tts.SupportsTags())
 	}
 }

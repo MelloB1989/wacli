@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,12 @@ import (
 //	                {"type":"ended", "reason"}
 //	brain → wacli:  {"type":"say", "text", "for"}   — speak this to the caller
 //	                {"type":"hangup"}               — end the call, once said
+//	                {"type":"flush"}                — a streamed reply is complete
+//
+// A reply may arrive as several says for one utterance. A say with "more" set
+// is queued into the same synthesis stream without forcing generation, so
+// sentences join with continuous prosody; the first say of a reply carries no
+// "more" and is generated at once, and "flush" (or a short idle) closes the turn.
 //
 // The greeting is simply the first say after start. "id" numbers utterances
 // and "for" names the one a say answers, so a reply to something the caller
@@ -80,6 +87,9 @@ const (
 	// talking before it is spoken anyway. Not speaking over somebody is the
 	// rule; a caller who never pauses gets answered regardless.
 	holdForCaller = 4 * time.Second
+
+	// idleFlush generates queued text when a streamed reply stalls or its closing flush never comes.
+	idleFlush = 400 * time.Millisecond
 )
 
 // fillers are spoken the moment an utterance goes to the brain, so the caller
@@ -120,6 +130,10 @@ type brainMsg struct {
 	// Interrupted marks an utterance spoken before the previous reply was
 	// heard in full.
 	Interrupted bool `json:"interrupted,omitempty"`
+	// More says the text joins the synthesis stream without forcing it out.
+	More bool `json:"more,omitempty"`
+	// TTSTags on start says the voice performs inline audio tags like [laughs].
+	TTSTags bool `json:"tts_tags,omitempty"`
 }
 
 // voiceSession owns one call's pipeline: media frames, speech both ways, turn
@@ -162,6 +176,11 @@ type voiceSession struct {
 	talking  atomic.Bool
 	cutReply atomic.Bool
 	discard  atomic.Bool
+	// cutFor is the utterance whose reply was interrupted mid-stream; its remaining says are dropped.
+	cutFor atomic.Int64
+	// flushTimer generates text queued without a flush if no further say arrives.
+	flushMu    sync.Mutex
+	flushTimer *time.Timer
 	// bargeMu guards the pause-then-confirm timer.
 	bargeMu    sync.Mutex
 	bargeTimer *time.Timer
@@ -276,6 +295,7 @@ func (v *voiceSession) startMsg(direction string) brainMsg {
 	return brainMsg{
 		Type: "start", CallID: v.callID, Peer: v.peer, PeerName: v.peerName,
 		Language: v.opts.Language, Direction: direction, Brief: v.opts.Brief,
+		TTSTags: speech.SupportsTags(v.currentTTS()),
 	}
 }
 
@@ -489,7 +509,9 @@ func (v *voiceSession) interrupt() {
 	// the caller kept talking through "mm-hm", which is what fillers are for.
 	if v.isReplyPlaying() {
 		v.cutReply.Store(true)
+		v.cutFor.Store(v.latest.Load())
 	}
+	v.stopFlushTimer()
 	v.svc.log.Infof("call %s: caller interrupted after %d frames; dropping the rest", v.callID, played)
 	go v.replaceTTS()
 }
@@ -608,6 +630,10 @@ func (v *voiceSession) currentTTSProvider() string {
 // this is deliberately new speech — and flushes so it is synthesised now
 // rather than fused into whatever comes next.
 func (v *voiceSession) speak(ctx context.Context, text string, reply bool) error {
+	if text = v.forVoice(text); text == "" {
+		return nil
+	}
+	v.stopFlushTimer()
 	v.discard.Store(false)
 	v.markSay(reply)
 	v.addPending(text, reply)
@@ -619,6 +645,100 @@ func (v *voiceSession) speak(ctx context.Context, text string, reply bool) error
 		return err
 	}
 	return t.Flush(ctx)
+}
+
+var audioTag = regexp.MustCompile(`\s*\[[A-Za-z][A-Za-z ,'-]{0,30}\]\s*`)
+
+// forVoice drops audio tags when the active voice would read them aloud, as a
+// fallback synthesiser does after a mid-call switch.
+func (v *voiceSession) forVoice(text string) string {
+	if t := v.currentTTS(); t == nil || speech.SupportsTags(t) {
+		return text
+	}
+	return strings.TrimSpace(audioTag.ReplaceAllString(text, " "))
+}
+
+// speakMore queues text into the current synthesis stream without forcing it
+// out, so consecutive sentences of one reply are voiced as one continuous
+// utterance. A timer generates it if the reply stalls.
+func (v *voiceSession) speakMore(ctx context.Context, text string) error {
+	if text = v.forVoice(text); text == "" {
+		return nil
+	}
+	v.discard.Store(false)
+	v.markSay(true)
+	v.addPending(text, true)
+	t := v.currentTTS()
+	if t == nil {
+		return errors.New("no synthesiser")
+	}
+	if err := t.Speak(ctx, text); err != nil {
+		return err
+	}
+	v.flushMu.Lock()
+	defer v.flushMu.Unlock()
+	if v.flushTimer != nil {
+		v.flushTimer.Stop()
+	}
+	v.flushTimer = time.AfterFunc(idleFlush, func() { v.flushNow(v.ctxOrBackground()) })
+	return nil
+}
+
+func (v *voiceSession) ctxOrBackground() context.Context {
+	if v.ctx != nil {
+		return v.ctx
+	}
+	return context.Background()
+}
+
+func (v *voiceSession) stopFlushTimer() {
+	v.flushMu.Lock()
+	if v.flushTimer != nil {
+		v.flushTimer.Stop()
+		v.flushTimer = nil
+	}
+	v.flushMu.Unlock()
+}
+
+// flushNow generates whatever speakMore queued.
+func (v *voiceSession) flushNow(ctx context.Context) {
+	v.stopFlushTimer()
+	if t := v.currentTTS(); t != nil {
+		_ = t.Flush(ctx)
+	}
+}
+
+// handleSay speaks one say from the brain: stale and cut replies are dropped,
+// the rest are queued, flushed unless more of the reply follows.
+func (v *voiceSession) handleSay(ctx context.Context, m brainMsg) {
+	if strings.TrimSpace(m.Text) == "" {
+		return
+	}
+	// A reply to an utterance the caller has already talked past is
+	// dropped, and the brain is told on the next turn that it went
+	// unheard. Replies with no "for" are the brain speaking of its
+	// own accord and are always delivered.
+	if m.For != 0 && m.For != v.latest.Load() {
+		v.svc.log.Infof("call %s: dropped a stale reply to utterance %d (caller is on %d)", v.callID, m.For, v.latest.Load())
+		v.cutReply.Store(true)
+		return
+	}
+	// The caller cut this reply off while later sentences were still in flight.
+	if m.For != 0 && m.For == v.cutFor.Load() {
+		v.svc.log.Infof("call %s: dropped the rest of an interrupted reply to utterance %d", v.callID, m.For)
+		return
+	}
+	v.waitForCallerPause(ctx)
+	v.svc.log.Infof("call %s: saying %q", v.callID, m.Text)
+	var err error
+	if m.More {
+		err = v.speakMore(ctx, m.Text)
+	} else {
+		err = v.speak(ctx, m.Text, true)
+	}
+	if err != nil && ctx.Err() == nil {
+		v.svc.log.Warnf("call %s: could not speak: %v", v.callID, err)
+	}
 }
 
 // respeakPending says again whatever a refusing provider swallowed. Nothing is
@@ -750,24 +870,13 @@ func (v *voiceSession) pumpBrain(ctx context.Context) {
 		}
 		switch m.Type {
 		case "say":
-			if strings.TrimSpace(m.Text) == "" {
-				continue
-			}
-			// A reply to an utterance the caller has already talked past is
-			// dropped, and the brain is told on the next turn that it went
-			// unheard. Replies with no "for" are the brain speaking of its
-			// own accord and are always delivered.
-			if m.For != 0 && m.For != v.latest.Load() {
-				v.svc.log.Infof("call %s: dropped a stale reply to utterance %d (caller is on %d)", v.callID, m.For, v.latest.Load())
-				v.cutReply.Store(true)
-				continue
-			}
-			v.waitForCallerPause(ctx)
-			v.svc.log.Infof("call %s: saying %q", v.callID, m.Text)
-			if err := v.speak(ctx, m.Text, true); err != nil && ctx.Err() == nil {
-				v.svc.log.Warnf("call %s: could not speak: %v", v.callID, err)
+			v.handleSay(ctx, m)
+		case "flush":
+			if m.For == 0 || (m.For == v.latest.Load() && m.For != v.cutFor.Load()) {
+				v.flushNow(ctx)
 			}
 		case "hangup":
+			v.flushNow(ctx)
 			v.drainThenFinish("brain hung up")
 			return
 		}

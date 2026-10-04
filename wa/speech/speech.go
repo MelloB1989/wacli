@@ -57,3 +57,12 @@ type TTS interface {
 	Err() string
 	Close() error
 }
+
+// TagSpeaker is a TTS that performs inline audio tags such as [laughs] instead of reading them aloud.
+type TagSpeaker interface{ SupportsTags() bool }
+
+// SupportsTags reports whether t performs inline audio tags.
+func SupportsTags(t TTS) bool {
+	ts, ok := t.(TagSpeaker)
+	return ok && ts.SupportsTags()
+}
