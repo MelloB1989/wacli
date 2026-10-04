@@ -61,3 +61,14 @@ func TestValidateBrainCall(t *testing.T) {
 		t.Error("valid combinations rejected")
 	}
 }
+
+func TestAnsweringACallDisarmsItsRingOut(t *testing.T) {
+	r := newCallRegistry()
+	r.put(&CallInfo{CallID: "c1", State: CallStateRinging, Direction: CallDirectionOut})
+	fired := false
+	r.armRingTimeout("c1", func() { fired = true })
+	r.setState("c1", CallStateAccepted)
+	if !fired {
+		t.Fatal("answering left the ring-out armed; it would hang up mid-call")
+	}
+}

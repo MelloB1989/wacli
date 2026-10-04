@@ -234,6 +234,13 @@ func (r *callRegistry) setState(callID, state string) (*CallInfo, bool) {
 		return nil, false
 	}
 	info.State = state
+	// An answered call is no longer ringing, so its ring-out must not end it.
+	if state == CallStateAccepted {
+		if cancel, ok := r.cancel[callID]; ok {
+			cancel()
+			delete(r.cancel, callID)
+		}
+	}
 	copied := *info
 	return &copied, true
 }
@@ -582,9 +589,7 @@ func (s *Service) onCallAccept(evt *events.CallAccept) {
 	if !ok {
 		return
 	}
-	// There is no media layer, so an "accepted" call is going to die shortly. Say so once, loudly,
-	// instead of leaving a confusing half-connected call in the list.
-	s.log.Warnf("call %s was answered, but wacli has no media support — the call will drop", evt.CallID)
+	s.log.Infof("call %s was answered", evt.CallID)
 	s.dispatchWebhook("call.accepted", callPayload(*info))
 }
 
