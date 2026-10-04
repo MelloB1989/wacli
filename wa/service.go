@@ -298,6 +298,10 @@ func (s *Service) StartConnectionWatchdog() {
 					s.forceReconnect("client reports disconnected")
 					continue
 				}
+				// Call media is not an event; reconnecting mid-call drops its signalling.
+				if len(s.ListCalls(true)) > 0 {
+					continue
+				}
 				if idle := s.sinceLastEvent(); idle > watchdogStaleAfter {
 					s.forceReconnect(fmt.Sprintf("no WhatsApp events for %s", idle.Round(time.Minute)))
 				}

@@ -848,6 +848,12 @@ func (v *voiceSession) send(m brainMsg) {
 // finish tears the session down exactly once, whichever side ended it first.
 func (v *voiceSession) finish(reason string) {
 	v.closed.Do(func() {
+		// The peer hears the hangup first; teardown below can take seconds.
+		if v.hangup != nil {
+			if err := v.hangup(); err != nil {
+				v.svc.log.Warnf("call %s: hangup: %v", v.callID, err)
+			}
+		}
 		v.send(brainMsg{Type: "ended", Reason: reason})
 		v.cancel()
 		_ = v.src.Close()
@@ -859,9 +865,6 @@ func (v *voiceSession) finish(reason string) {
 			_ = t.Close()
 		}
 		_ = v.conn.Close(websocket.StatusNormalClosure, "call ended")
-		if v.hangup != nil {
-			_ = v.hangup()
-		}
 		if v.dump != nil {
 			_ = v.dump.Close()
 		}
