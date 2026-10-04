@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -393,6 +394,10 @@ func NewHTTPHandler(service *Service) http.Handler {
 				Audio    string `json:"audio,omitempty"`
 				Repeat   bool   `json:"repeat,omitempty"`
 				Record   string `json:"record,omitempty"`
+				Brain    bool   `json:"brain,omitempty"`
+				Brief    string `json:"brief,omitempty"`
+				BrainURL string `json:"brain_url,omitempty"`
+				Language string `json:"language,omitempty"`
 			}
 			if err := decodeJSON(r, &body); err != nil {
 				writeError(w, http.StatusBadRequest, err)
@@ -400,6 +405,27 @@ func NewHTTPHandler(service *Service) http.Handler {
 			}
 			if strings.TrimSpace(body.To) == "" {
 				writeError(w, http.StatusBadRequest, errors.New("to is required"))
+				return
+			}
+			if err := validateBrainCall(body.Brain, body.Say, body.Audio); err != nil {
+				writeError(w, http.StatusBadRequest, err)
+				return
+			}
+			if body.Brain {
+				ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				defer cancel()
+				info, err := service.PlaceSpokenCall(ctx, body.To, VoiceBrainOptions{
+					BrainURL: brainURLOrDefault(body.BrainURL),
+					Language: body.Language,
+					Voice:    body.Voice,
+					RingFor:  ringForSeconds(body.RingFor, body.NoExpire),
+					Brief:    body.Brief,
+				})
+				if err != nil {
+					writeError(w, http.StatusBadRequest, err)
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "call": info})
 				return
 			}
 			opts := PlaceCallOptions{Video: body.Video, Audio: AudioRequest{
@@ -1444,6 +1470,31 @@ func handleAutoReplyDetail(service *Service, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func validateBrainCall(brain bool, say, audio string) error {
+	if brain && (strings.TrimSpace(say) != "" || strings.TrimSpace(audio) != "") {
+		return errors.New("brain cannot be combined with say or audio")
+	}
+	return nil
+}
+
+// brainURLOrDefault falls back to WACLI_BRAIN_URL when the request names no brain.
+func brainURLOrDefault(u string) string {
+	if strings.TrimSpace(u) != "" {
+		return u
+	}
+	return strings.TrimSpace(os.Getenv("WACLI_BRAIN_URL"))
+}
+
+func ringForSeconds(secs int, noExpire bool) time.Duration {
+	switch {
+	case noExpire:
+		return -1
+	case secs > 0:
+		return time.Duration(secs) * time.Second
+	}
+	return 0
 }
 
 func decodeJSON(r *http.Request, dest any) error {

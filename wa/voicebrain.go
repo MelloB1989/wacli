@@ -98,6 +98,8 @@ type VoiceBrainOptions struct {
 	// NoFiller silences the acknowledgement words for brains that want full
 	// control of every syllable.
 	NoFiller bool
+	// Brief tells the brain what an outgoing call is for.
+	Brief string
 }
 
 // brainMsg is every message in either direction.
@@ -108,6 +110,7 @@ type brainMsg struct {
 	PeerName  string `json:"peer_name,omitempty"`
 	Language  string `json:"language,omitempty"`
 	Direction string `json:"direction,omitempty"`
+	Brief     string `json:"brief,omitempty"`
 	Text      string `json:"text,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	// ID numbers an utterance; For names the utterance a say answers.
@@ -266,11 +269,13 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 }
 
 // begin tells the brain the party is live. Its first say is the greeting.
-func (v *voiceSession) begin(direction string) {
-	v.send(brainMsg{
+func (v *voiceSession) begin(direction string) { v.send(v.startMsg(direction)) }
+
+func (v *voiceSession) startMsg(direction string) brainMsg {
+	return brainMsg{
 		Type: "start", CallID: v.callID, Peer: v.peer, PeerName: v.peerName,
-		Language: v.opts.Language, Direction: direction,
-	})
+		Language: v.opts.Language, Direction: direction, Brief: v.opts.Brief,
+	}
 }
 
 // connectSTT dials transcription while the call is already live.
