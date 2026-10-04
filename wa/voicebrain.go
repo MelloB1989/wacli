@@ -73,7 +73,8 @@ const (
 
 	// hangupDrain bounds how long a hangup waits for the goodbye to finish
 	// playing. Cutting "bye" in half is worse than a second's delay.
-	hangupDrain = 8 * time.Second
+	hangupDrain    = 8 * time.Second
+	hangupDrainMax = 90 * time.Second
 
 	// holdForCaller bounds how long a reply waits for the caller to stop
 	// talking before it is spoken anyway. Not speaking over somebody is the
@@ -805,11 +806,14 @@ func (v *voiceSession) waitForCallerPause(ctx context.Context) {
 // message arrives cut the goodbye in half every time.
 func (v *voiceSession) drainThenFinish(reason string) {
 	deadline := time.Now().Add(hangupDrain)
+	// Speech still playing extends the wait, so a long goodbye is not cut; the hard stop bounds a stuck voice.
+	hardStop := time.Now().Add(hangupDrainMax)
 	// Synthesis needs a moment to deliver the goodbye before the queue means
 	// anything: an empty queue at t=0 reads as "nothing left to say".
 	time.Sleep(600 * time.Millisecond)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && time.Now().Before(hardStop) {
 		if v.src.Depth() > 0 {
+			deadline = time.Now().Add(hangupDrain)
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
