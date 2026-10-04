@@ -170,3 +170,41 @@ func TestFlashModelKeepsTheSpeechSocket(t *testing.T) {
 		t.Fatalf("path %q tags %v", path, tts.SupportsTags())
 	}
 }
+
+// The dialogue socket closes after 20 s idle, so its keepalive must beat the speech socket's cadence.
+func TestDialogueKeepaliveBeatsTheIdleLimit(t *testing.T) {
+	old := dialogueKeepaliveEvery
+	dialogueKeepaliveEvery = 100 * time.Millisecond
+	t.Cleanup(func() { dialogueKeepaliveEvery = old })
+	ka := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, data, err := c.Read(context.Background())
+			if err != nil {
+				return
+			}
+			if strings.Contains(string(data), "keep_alive") {
+				select {
+				case ka <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+	tts, err := Dial(context.Background(), Config{APIKey: "k", VoiceID: "v1", Model: "eleven_v4_turbo", BaseURL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+	select {
+	case <-ka:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no keep_alive on an idle dialogue socket")
+	}
+}

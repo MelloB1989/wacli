@@ -72,7 +72,7 @@ const (
 	// cough, a laugh, a chair scraping: the detector fires, nothing follows,
 	// and playback resumes from the same frame with nothing lost. Real
 	// interruptions ("wait", "no", "hang on") are longer than this.
-	bargeConfirm = 250 * time.Millisecond
+	bargeConfirm = 700 * time.Millisecond
 
 	// maxSilentSynthDeaths bounds how often a call redials a synthesiser that
 	// keeps closing before it has said anything.
@@ -431,6 +431,10 @@ func (v *voiceSession) pumpSpeech(ctx context.Context) {
 			if !ev.Final || strings.TrimSpace(ev.Text) == "" {
 				continue
 			}
+			// Words over a reply are an interruption whatever the energy detector made of them.
+			if v.speakingNow() {
+				v.interrupt()
+			}
 			mu.Lock()
 			pending.WriteString(strings.TrimSpace(ev.Text))
 			pending.WriteByte(' ')
@@ -462,7 +466,7 @@ func (v *voiceSession) onCallerSound() {
 	if !v.speakingNow() {
 		return
 	}
-	v.src.Pause()
+	// Playback keeps going: pausing on every blip made the voice stutter; only sustained sound interrupts.
 	v.bargeMu.Lock()
 	defer v.bargeMu.Unlock()
 	if v.bargeTimer != nil {
@@ -473,7 +477,6 @@ func (v *voiceSession) onCallerSound() {
 		// Anything else — the sound stopped, or the reply finished on its
 		// own during the wait — and playback just carries on.
 		if !v.talking.Load() || !v.speakingNow() {
-			v.src.Resume()
 			return
 		}
 		v.interrupt()
@@ -487,8 +490,8 @@ func (v *voiceSession) onCallerQuiet() {
 	timer := v.bargeTimer
 	v.bargeTimer = nil
 	v.bargeMu.Unlock()
-	if timer != nil && timer.Stop() {
-		v.src.Resume()
+	if timer != nil {
+		timer.Stop()
 	}
 }
 

@@ -47,6 +47,9 @@ const (
 	keepaliveEvery = 20 * time.Second
 )
 
+// dialogueKeepaliveEvery is under the dialogue socket's fixed 20 s idle limit.
+var dialogueKeepaliveEvery = 6 * time.Second
+
 // Config selects the voice and how it sounds.
 type Config struct {
 	APIKey  string
@@ -284,7 +287,11 @@ func (t *TTS) writeRaw(ctx context.Context, m any) error {
 // keepalive holds the socket open through a silence longer than the server's
 // idle limit. A lone space is buffered, never spoken.
 func (t *TTS) keepalive(ctx context.Context) {
-	tick := time.NewTicker(keepaliveEvery / 2)
+	every := keepaliveEvery
+	if t.dialogue {
+		every = dialogueKeepaliveEvery
+	}
+	tick := time.NewTicker(every / 2)
 	defer tick.Stop()
 	for {
 		select {
@@ -296,7 +303,7 @@ func (t *TTS) keepalive(ctx context.Context) {
 			t.wmu.Lock()
 			idle := time.Since(t.lastSend)
 			t.wmu.Unlock()
-			if idle < keepaliveEvery || t.Err() != "" {
+			if idle < every || t.Err() != "" {
 				continue
 			}
 			var err error
