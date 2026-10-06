@@ -5,6 +5,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	meowcaller "github.com/purpshell/meowcaller"
 )
@@ -74,6 +75,8 @@ type streamSource struct {
 	// played counts frames actually delivered to the codec, so a session can
 	// tell how much of a reply the caller heard before cutting it off.
 	played atomic.Int64
+	// tap sees every real frame handed to the codec; set before the call starts.
+	tap func(frame []float32, at time.Time)
 }
 
 func newStreamSource() *streamSource {
@@ -111,6 +114,9 @@ func (s *streamSource) ReadFrame() ([]float32, error) {
 	s.queue[0] = nil
 	s.queue = s.queue[1:]
 	s.played.Add(1)
+	if s.tap != nil {
+		s.tap(frame, time.Now())
+	}
 	return frame, nil
 }
 
@@ -218,6 +224,8 @@ type streamSink struct {
 
 	frames  atomic.Int64
 	dropped atomic.Int64
+	// tap sees each frame as it is queued for transcription; set before the call starts.
+	tap func(pcm []byte, at time.Time)
 }
 
 func newStreamSink() *streamSink {
@@ -230,8 +238,12 @@ func (s *streamSink) WriteFrame(frame []float32) error {
 		return nil
 	}
 	s.frames.Add(1)
+	pcm := floatToPCM(frame)
+	if s.tap != nil {
+		s.tap(pcm, time.Now())
+	}
 	select {
-	case s.out <- floatToPCM(frame):
+	case s.out <- pcm:
 	default:
 		s.dropped.Add(1)
 	}

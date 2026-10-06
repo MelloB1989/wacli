@@ -151,6 +151,7 @@ type voiceSession struct {
 	callID   string
 	peer     string
 	peerName string
+	group    bool
 
 	// turns holds at most ONE utterance waiting for the brain, so a caller who
 	// keeps talking gets an answer to their latest thought, not a queue of
@@ -161,6 +162,11 @@ type voiceSession struct {
 	micFrames int
 	sttEvents int
 	dump      *os.File
+	rec       *callRecorder
+	lang      atomic.Value // last language the transcriber reported
+	heardN    atomic.Int64
+	saidN     atomic.Int64
+	barges    atomic.Int64
 
 	// Turn-taking state, all safe across the pumps.
 	//
@@ -219,7 +225,7 @@ type voiceSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	hangup func() error
-	closed sync.Once
+	closed atomic.Bool
 	mu     sync.Mutex // guards conn writes
 }
 
@@ -273,6 +279,13 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 		callID: callID, peer: peer, peerName: peerName,
 		turns: make(chan string, 1), ctx: sessCtx, cancel: cancel,
 	}
+	if rec := newCallRecorder(callRecordRoot(), callID, time.Now()); rec != nil {
+		v.rec = rec
+		v.src.tap = rec.Karmax
+		v.sink.tap = rec.Caller
+		rec.Event("tts_ready", "provider", ttsProvider, "model", ttsModel(ttsProvider),
+			"connect_ms", time.Since(ttsStart).Milliseconds())
+	}
 	if path := strings.TrimSpace(os.Getenv("WACLI_VOICE_DUMP")); path != "" {
 		if f, err := os.Create(path); err == nil {
 			v.dump = f
@@ -288,8 +301,35 @@ func (s *Service) startVoiceSession(ctx context.Context, opts VoiceBrainOptions,
 	return v, nil
 }
 
+// observeCall records the call's own milestones: relay binding, inbound audio, how it ended.
+func (v *voiceSession) observeCall(id string) {
+	if v.rec == nil || v.svc.media == nil {
+		return
+	}
+	v.svc.media.observe(id,
+		func() { v.rec.Event("inbound_flowing") },
+		func(r meowcaller.RelayInfo) {
+			v.rec.Note("relay", map[string]any{"name": r.Name, "addr": r.Addr, "token_id": r.TokenID, "rotation": r.Rotation})
+			v.rec.Event("relay", "name", r.Name, "addr", r.Addr, "token_id", r.TokenID, "rotation", r.Rotation)
+		},
+		func(reason string) {
+			by := "peer"
+			if reason == "hangup" {
+				by = "us"
+			}
+			v.rec.Event("terminated", "by", by, "reason", reason)
+		})
+}
+
 // begin tells the brain the party is live. Its first say is the greeting.
 func (v *voiceSession) begin(direction string) { v.send(v.startMsg(direction)) }
+
+// recStart opens the event log with who the call is with and where the brain is.
+func (v *voiceSession) recStart(direction string) {
+	v.rec.Note("direction", direction)
+	v.rec.Event("start", "direction", direction, "peer", v.peer, "peer_name", v.peerName,
+		"group", v.group, "brain_url", v.opts.BrainURL, "language", v.opts.Language)
+}
 
 func (v *voiceSession) startMsg(direction string) brainMsg {
 	return brainMsg{
@@ -311,6 +351,7 @@ func (v *voiceSession) connectSTT(ctx context.Context, language string) {
 	if err != nil {
 		if ctx.Err() == nil {
 			v.svc.log.Warnf("call %s: nothing can hear the caller: %v", v.callID, err)
+			v.rec.Event("error", "where", "stt", "error", err.Error())
 			go v.finish("transcription unavailable")
 		}
 		return
@@ -320,6 +361,7 @@ func (v *voiceSession) connectSTT(ctx context.Context, language string) {
 	v.sttMu.Unlock()
 	v.svc.log.Infof("call %s: hearing via %s (connected in %v)", v.callID, provider,
 		time.Since(start).Round(time.Millisecond))
+	v.rec.Event("stt_ready", "provider", provider, "connect_ms", time.Since(start).Milliseconds())
 }
 
 func (v *voiceSession) currentSTT() speech.STT {
@@ -385,6 +427,7 @@ func (v *voiceSession) pumpMic(ctx context.Context) {
 			if err := stt.Send(ctx, frame); err != nil {
 				if ctx.Err() == nil {
 					v.svc.log.Warnf("call %s: transcription send: %v", v.callID, err)
+					v.rec.Event("error", "where", "stt_send", "error", err.Error())
 				}
 				return
 			}
@@ -431,6 +474,9 @@ func (v *voiceSession) pumpSpeech(ctx context.Context) {
 			if !ev.Final || strings.TrimSpace(ev.Text) == "" {
 				continue
 			}
+			if ev.Language != "" {
+				v.lang.Store(ev.Language)
+			}
 			// Words over a reply are an interruption whatever the energy detector made of them.
 			if v.speakingNow() {
 				v.interrupt()
@@ -466,6 +512,7 @@ func (v *voiceSession) onCallerSound() {
 	if !v.speakingNow() {
 		return
 	}
+	v.rec.Event("barge_sound")
 	// Playback keeps going: pausing on every blip made the voice stutter; only sustained sound interrupts.
 	v.bargeMu.Lock()
 	defer v.bargeMu.Unlock()
@@ -479,6 +526,7 @@ func (v *voiceSession) onCallerSound() {
 		if !v.talking.Load() || !v.speakingNow() {
 			return
 		}
+		v.rec.Event("barge_confirmed")
 		v.interrupt()
 	})
 }
@@ -516,6 +564,8 @@ func (v *voiceSession) interrupt() {
 	}
 	v.stopFlushTimer()
 	v.svc.log.Infof("call %s: caller interrupted after %d frames; dropping the rest", v.callID, played)
+	v.barges.Add(1)
+	v.rec.Event("interrupt", "frames_played", played)
 	go v.replaceTTS()
 }
 
@@ -603,6 +653,7 @@ func (v *voiceSession) replaceTTS() {
 		// The old socket stays; the discard flag still protects the caller
 		// from the interrupted reply, just less airtightly.
 		v.svc.log.Warnf("call %s: could not replace the synthesiser after an interruption: %v", v.callID, err)
+		v.rec.Event("error", "where", "tts_reconnect", "error", err.Error())
 		return
 	}
 	v.ttsMu.Lock()
@@ -611,6 +662,7 @@ func (v *voiceSession) replaceTTS() {
 	v.ttsMu.Unlock()
 	if provider != oldProvider {
 		v.svc.log.Warnf("call %s: now speaking via %s (was %s)", v.callID, provider, oldProvider)
+		v.rec.Event("tts_ready", "provider", provider, "model", ttsModel(provider), "was", oldProvider)
 	}
 	if old != nil {
 		_ = old.Close()
@@ -723,16 +775,20 @@ func (v *voiceSession) handleSay(ctx context.Context, m brainMsg) {
 	// own accord and are always delivered.
 	if m.For != 0 && m.For != v.latest.Load() {
 		v.svc.log.Infof("call %s: dropped a stale reply to utterance %d (caller is on %d)", v.callID, m.For, v.latest.Load())
+		v.rec.Event("stale_dropped", "for", m.For, "latest", v.latest.Load(), "text", m.Text)
 		v.cutReply.Store(true)
 		return
 	}
 	// The caller cut this reply off while later sentences were still in flight.
 	if m.For != 0 && m.For == v.cutFor.Load() {
 		v.svc.log.Infof("call %s: dropped the rest of an interrupted reply to utterance %d", v.callID, m.For)
+		v.rec.Event("stale_dropped", "for", m.For, "reason", "interrupted", "text", m.Text)
 		return
 	}
 	v.waitForCallerPause(ctx)
 	v.svc.log.Infof("call %s: saying %q", v.callID, m.Text)
+	v.saidN.Add(1)
+	v.rec.Event("saying", "text", m.Text, "for", m.For, "more", m.More)
 	var err error
 	if m.More {
 		err = v.speakMore(ctx, m.Text)
@@ -741,6 +797,7 @@ func (v *voiceSession) handleSay(ctx context.Context, m brainMsg) {
 	}
 	if err != nil && ctx.Err() == nil {
 		v.svc.log.Warnf("call %s: could not speak: %v", v.callID, err)
+		v.rec.Event("error", "where", "tts_speak", "error", err.Error())
 	}
 }
 
@@ -755,6 +812,7 @@ func (v *voiceSession) respeakPending(ctx context.Context) {
 	for _, line := range lines {
 		if err := v.speak(ctx, line, reply); err != nil {
 			v.svc.log.Warnf("call %s: could not re-speak after switching provider: %v", v.callID, err)
+			v.rec.Event("error", "where", "tts_respeak", "error", err.Error())
 			return
 		}
 	}
@@ -790,6 +848,9 @@ func (v *voiceSession) runTurns(ctx context.Context) {
 			v.latest.Store(id)
 			interrupted := v.cutReply.Swap(false)
 			v.svc.log.Infof("call %s: heard %q", v.callID, utterance)
+			lang, _ := v.lang.Load().(string)
+			v.heardN.Add(1)
+			v.rec.Event("heard", "id", id, "text", utterance, "language", lang, "interrupted", interrupted)
 			if !v.opts.NoFiller {
 				v.filled++
 				_ = v.speak(ctx, voiceFillers[v.filled%len(voiceFillers)], false)
@@ -832,6 +893,7 @@ func (v *voiceSession) pumpVoice(ctx context.Context) {
 			deaths = 0
 		} else if deaths++; deaths > maxSilentSynthDeaths {
 			v.svc.log.Warnf("call %s: synthesis failed %d times without a sound; the call has no voice", v.callID, deaths)
+			v.rec.Event("error", "where", "tts_dead", "deaths", deaths)
 			return
 		}
 		if ctx.Err() != nil {
@@ -845,8 +907,10 @@ func (v *voiceSession) pumpVoice(ctx context.Context) {
 			if reason := t.Err(); reason != "" {
 				if noteRefusal(provider, reason) {
 					v.svc.log.Warnf("call %s: %s refused and is skipped for new calls for a while: %s", v.callID, provider, reason)
+					v.rec.Event("warning", "where", "tts_refused", "provider", provider, "reason", reason)
 				} else {
 					v.svc.log.Warnf("call %s: %s closed: %s", v.callID, provider, reason)
+					v.rec.Event("warning", "where", "tts_closed", "provider", provider, "reason", reason)
 				}
 			}
 			v.replaceTTS()
@@ -869,6 +933,7 @@ func (v *voiceSession) pumpBrain(ctx context.Context) {
 		var m brainMsg
 		if err := json.Unmarshal(data, &m); err != nil {
 			v.svc.log.Warnf("call %s: bad brain message: %v", v.callID, err)
+			v.rec.Event("warning", "where", "brain_message", "error", err.Error())
 			continue
 		}
 		switch m.Type {
@@ -879,6 +944,7 @@ func (v *voiceSession) pumpBrain(ctx context.Context) {
 				v.flushNow(ctx)
 			}
 		case "hangup":
+			v.rec.Event("hangup_requested", "by", "brain")
 			v.flushNow(ctx)
 			v.drainThenFinish("brain hung up")
 			return
@@ -959,11 +1025,16 @@ func (v *voiceSession) send(m brainMsg) {
 
 // finish tears the session down exactly once, whichever side ended it first.
 func (v *voiceSession) finish(reason string) {
-	v.closed.Do(func() {
+	// Not a sync.Once: hangup ends the call, whose end hook calls finish again, and a Once would wait on itself.
+	if v.closed.CompareAndSwap(false, true) {
 		// The peer hears the hangup first; teardown below can take seconds.
 		if v.hangup != nil {
-			if err := v.hangup(); err != nil {
+			err := v.hangup()
+			if err != nil {
 				v.svc.log.Warnf("call %s: hangup: %v", v.callID, err)
+				v.rec.Event("hangup_sent", "error", err.Error())
+			} else {
+				v.rec.Event("hangup_sent")
 			}
 		}
 		v.send(brainMsg{Type: "ended", Reason: reason})
@@ -986,6 +1057,17 @@ func (v *voiceSession) finish(reason string) {
 		// anybody reads after a call: underruns are stutters, drops are skips.
 		v.svc.log.Infof("spoken call %s finished: %s (played %d frames, %d underruns, %d dropped)",
 			v.callID, reason, played, underruns, dropped)
+		v.rec.Event("finished", "reason", reason, "frames_played", played, "underruns", underruns, "dropped", dropped)
+		v.rec.Note("peer", v.peer)
+		v.rec.Note("group", v.group)
+		v.rec.Note("utterances_heard", v.heardN.Load())
+		v.rec.Note("replies_spoken", v.saidN.Load())
+		v.rec.Note("interruptions", v.barges.Load())
+		v.rec.Note("frames_played", played)
+		v.rec.Note("underruns", underruns)
+		v.rec.Note("frames_dropped", dropped)
+		v.rec.Note("uplink_frames_dropped", v.sink.dropped.Load())
+		v.rec.Close(reason)
 		// Last, and here rather than at each call site: this is the one place
 		// every spoken call passes through on its way out. The plain call path
 		// released the slot from its media-end callback and the spoken path
@@ -995,7 +1077,7 @@ func (v *voiceSession) finish(reason string) {
 		// releaseAndDrain may start the next queued call, so it goes after the
 		// teardown above rather than before it.
 		v.svc.queue.finished(v.svc, v.callID)
-	})
+	}
 }
 
 // PlaceSpokenCall rings the contact and holds a live conversation driven by the brain.
@@ -1038,10 +1120,14 @@ func (s *Service) PlaceSpokenCall(ctx context.Context, recipient string, opts Vo
 	}
 	s.media.track(s, call)
 	sess.callID = call.ID()
+	sess.rec.SetCallID(call.ID())
+	sess.recStart("outgoing")
 	sess.hangup = call.Hangup
+	sess.observeCall(call.ID())
 
 	call.Receive(sess.sink)
 	call.OnPeerAccept(func() {
+		sess.rec.Event("answered", "by", "peer")
 		call.Play(sess.src)
 		sess.begin("outgoing")
 	})
@@ -1122,16 +1208,21 @@ func (s *Service) AnswerSpokenCall(ctx context.Context, ref string, opts VoiceBr
 		return CallInfo{}, err
 	}
 	sess.hangup = call.Hangup
+	_, sess.group = call.GroupState()
+	sess.recStart("incoming")
+	sess.observeCall(call.ID())
 
 	call.Receive(sess.sink)
 	s.media.onEnd(call.ID(), func() { sess.finish("call ended") })
 
 	if err := call.Answer(); err != nil {
+		sess.rec.Event("error", "where", "answer", "error", err.Error())
 		sess.finish("answer failed")
 		s.queue.finished(s, call.ID())
 		return CallInfo{}, fmt.Errorf("answer: %w", err)
 	}
 	call.Play(sess.src)
+	sess.rec.Event("accepted")
 	sess.begin("incoming")
 
 	s.log.Infof("answered spoken call %s from %s", call.ID(), call.Peer())

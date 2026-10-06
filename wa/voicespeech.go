@@ -201,3 +201,11 @@ func sttTerms() []string {
 	}
 	return out
 }
+
+// ttsModel names the synthesis model for the recording, where the provider has one.
+func ttsModel(provider string) string {
+	if provider == providerElevenLabs {
+		return env("ELEVENLABS_MODEL")
+	}
+	return ""
+}

@@ -45,6 +45,12 @@ type callMedia struct {
 type liveCall struct {
 	call    *meowcaller.Call
 	cleanup []func()
+	// Observers of the call's lifecycle, for the per-call recording.
+	ready    []func()
+	endFns   []func(reason string)
+	relayFns []func(meowcaller.RelayInfo)
+	relay    *meowcaller.RelayInfo
+	flowing  bool
 }
 
 // AudioRequest describes a call's audio in both directions. Say and File are mutually exclusive.
@@ -80,6 +86,7 @@ func newCallMedia(s *Service, log zerolog.Logger) *callMedia {
 			s.log.Infof("recording call diagnostics to %s", dir)
 		}
 	}
+	startCallRecordJanitor(s.log.Infof)
 	m.client = meowcaller.NewClient(s.client, opts...)
 	m.client.OnIncomingCall(func(call *meowcaller.Call) {
 		m.track(s, call)
@@ -101,13 +108,40 @@ func (m *callMedia) track(s *Service, call *meowcaller.Call) {
 	})
 	// OnReady fires on the first RTP decoded *from* the relay, i.e. it reports inbound audio, not
 	// outbound readiness. Outbound playback must never wait on it — see attachAudio.
-	call.OnReady(func() { s.log.Infof("call %s: inbound audio flowing", id) })
+	call.OnReady(func() {
+		s.log.Infof("call %s: inbound audio flowing", id)
+		m.mu.Lock()
+		var fns []func()
+		if lc := m.live[id]; lc != nil {
+			lc.flowing = true
+			fns = append(fns, lc.ready...)
+		}
+		m.mu.Unlock()
+		for _, fn := range fns {
+			fn()
+		}
+	})
+	call.OnRelay(func(info meowcaller.RelayInfo) {
+		m.mu.Lock()
+		var fns []func(meowcaller.RelayInfo)
+		if lc := m.live[id]; lc != nil {
+			lc.relay = &info
+			fns = append(fns, lc.relayFns...)
+		}
+		m.mu.Unlock()
+		for _, fn := range fns {
+			fn(info)
+		}
+	})
 	call.OnEnd(func(reason string) {
 		m.mu.Lock()
 		lc := m.live[id]
 		delete(m.live, id)
 		m.mu.Unlock()
 		if lc != nil {
+			for _, fn := range lc.endFns {
+				fn(reason)
+			}
 			for _, fn := range lc.cleanup {
 				fn()
 			}
@@ -124,6 +158,33 @@ func (m *callMedia) onEnd(id string, fn func()) {
 	defer m.mu.Unlock()
 	if lc, ok := m.live[id]; ok {
 		lc.cleanup = append(lc.cleanup, fn)
+	}
+}
+
+// observe registers lifecycle observers; the last relay and a flowing state are replayed to late registrants.
+func (m *callMedia) observe(id string, ready func(), relay func(meowcaller.RelayInfo), end func(reason string)) {
+	m.mu.Lock()
+	lc, ok := m.live[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if ready != nil {
+		lc.ready = append(lc.ready, ready)
+	}
+	if relay != nil {
+		lc.relayFns = append(lc.relayFns, relay)
+	}
+	if end != nil {
+		lc.endFns = append(lc.endFns, end)
+	}
+	flowing, last := lc.flowing, lc.relay
+	m.mu.Unlock()
+	if flowing && ready != nil {
+		ready()
+	}
+	if last != nil && relay != nil {
+		relay(*last)
 	}
 }
 
