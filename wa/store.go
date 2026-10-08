@@ -29,9 +29,10 @@ const sqliteDriver = "sqlite"
 // different spelling from the cgo driver's _foreign_keys/_busy_timeout parameters but sets the same
 // two things. busy_timeout matters more than it looks: the daemon writes from the whatsmeow event
 // goroutine while HTTP handlers read, so without it a concurrent write returns SQLITE_BUSY instead
-// of waiting.
+// of waiting. WAL lets readers run beside the writer, and immediate transactions take the write
+// lock up front so a read-then-write never fails its upgrade with SQLITE_BUSY.
 func sqliteDSN(path string) string {
-	return "file:" + path + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	return "file:" + path + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_txlock=immediate"
 }
 
 const (
