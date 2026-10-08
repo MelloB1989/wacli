@@ -33,3 +33,7 @@ desktop/build/bin/
 # Local-only research archive: the from-scratch call media stack, its test audio and
 # capture harnesses. Kept on disk, deliberately never committed.
 /_research/
+
+# Locally built voice daemon (deployed from this directory, never committed)
+/wacli-voice
+/wacli-voice.prev
