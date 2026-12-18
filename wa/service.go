@@ -104,6 +104,7 @@ func NewService(store *Store) (*Service, error) {
 			return nil, fmt.Errorf("get first device: %w", err)
 		}
 	}
+	applyWAVersionOverride(log)
 	client := whatsmeow.NewClient(dev, log)
 	if client == nil {
 		db.Close()

@@ -5,7 +5,7 @@ contributions of all sizes are welcome.
 
 ## Development setup
 
-Requirements: **Go 1.25+** and a C toolchain (CGO is required for the SQLite
+Requirements: **Go 1.26+** and a C toolchain (CGO is required for the SQLite
 driver `mattn/go-sqlite3`).
 
 ```bash

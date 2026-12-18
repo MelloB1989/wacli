@@ -37,7 +37,7 @@ party sees your messages.
 
 ## Install
 
-Requires **Go 1.25+** and **CGO** (SQLite via `mattn/go-sqlite3`).
+Requires **Go 1.26+** and **CGO** (SQLite via `mattn/go-sqlite3`).
 
 ```bash
 go install github.com/MelloB1989/wacli@latest
@@ -136,6 +136,8 @@ desktop/                Wails desktop app (separate Go module)
 ```
 
 State directory: `~/.wacli` (override with `WACLI_HOME`).
+
+If WhatsApp rejects the client as outdated (405), set `WACLI_WA_VERSION` (e.g. `2.3000.1059353698`) to override the built-in web client version until wacli is rebuilt.
 
 ## Security & safety
 
